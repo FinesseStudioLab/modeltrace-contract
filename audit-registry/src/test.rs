@@ -11,8 +11,8 @@
 use super::*;
 use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
-    vec, Env, IntoVal,
+    testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
+    vec, Env, Event as _, IntoVal,
 };
 
 // ---------------------------------------------------------------------------
@@ -170,6 +170,25 @@ fn model(env: &Env) -> Symbol {
     Symbol::new(env, "gpt_4o")
 }
 
+fn last_event(f: &Fixture) -> (Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val) {
+    f.env
+        .events()
+        .all()
+        .last()
+        .expect("expected a published event")
+}
+
+fn assert_event_matches(
+    f: &Fixture,
+    expected_topics: soroban_sdk::Vec<soroban_sdk::Val>,
+    expected_data: soroban_sdk::Val,
+) {
+    let (contract, topics, data) = last_event(f);
+    assert_eq!(contract, f.registry);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(data, expected_data);
+}
+
 // ---------------------------------------------------------------------------
 // The subject's own authority
 // ---------------------------------------------------------------------------
@@ -184,6 +203,13 @@ fn test_subject_submitting_for_itself_succeeds() {
     f.sign_submit(&subject, &id, &policy);
     f.client()
         .submit_attestation(&subject, &subject, &id, &model(&f.env), &policy);
+
+    let expected = AttestationRecorded {
+        id: id.clone(),
+        subject: subject.clone(),
+        submitter: subject.clone(),
+    };
+    assert_event_matches(&f, expected.topics(&f.env), expected.data(&f.env));
 
     let recorded = f.client().get_attestation(&id);
     assert_eq!(recorded.subject, subject);
@@ -464,6 +490,12 @@ fn test_verify_returns_false_for_unknown_superseded_and_mismatched_subject() {
     }]);
     f.client().supersede_attestation(&subject, &old_id, &new_id);
 
+    let expected = AttestationSuperseded {
+        old_id: old_id.clone(),
+        new_id: new_id.clone(),
+    };
+    assert_event_matches(&f, expected.topics(&f.env), expected.data(&f.env));
+
     assert!(!f.client().verify_attestation(&old_id, &subject));
     assert!(f.client().verify_attestation(&new_id, &subject));
 }
@@ -589,4 +621,174 @@ fn test_double_initialize_is_rejected() {
         f.client().try_initialize(&other),
         Err(Ok(raised(Error::AlreadyInitialized)))
     );
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint coverage: init, admin, reads, version, and time-dependent state
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_initialize_succeeds_and_installs_the_admin() {
+    let f = setup();
+    let relay = Address::generate(&f.env);
+    f.allow(&relay);
+    assert!(f.client().is_caller_allowed(&relay));
+}
+
+#[test]
+fn test_initialize_requires_admin_authorization() {
+    let env = Env::default();
+    let registry = env.register(AuditRegistry, ());
+    let admin = Address::generate(&env);
+    let client = AuditRegistryClient::new(&env, &registry);
+
+    env.mock_auths(&[]);
+    assert!(client.try_initialize(&admin).is_err());
+    assert_eq!(
+        client.try_allow_caller(&Address::generate(&env)),
+        Err(Ok(raised(Error::NotInitialized)))
+    );
+}
+
+#[test]
+fn test_admin_operations_before_initialize_fail_with_not_initialized() {
+    let env = Env::default();
+    let registry = env.register(AuditRegistry, ());
+    let caller = Address::generate(&env);
+    let client = AuditRegistryClient::new(&env, &registry);
+
+    env.mock_auths(&[]);
+    assert_eq!(
+        client.try_allow_caller(&caller),
+        Err(Ok(raised(Error::NotInitialized)))
+    );
+    assert_eq!(
+        client.try_revoke_caller(&caller),
+        Err(Ok(raised(Error::NotInitialized)))
+    );
+}
+
+#[test]
+fn test_is_caller_allowed_reports_only_allowlisted_callers() {
+    let f = setup();
+    let allowed = Address::generate(&f.env);
+    let unknown = Address::generate(&f.env);
+
+    assert!(!f.client().is_caller_allowed(&allowed));
+    assert!(!f.client().is_caller_allowed(&unknown));
+
+    f.allow(&allowed);
+    assert!(f.client().is_caller_allowed(&allowed));
+    assert!(!f.client().is_caller_allowed(&unknown));
+}
+
+#[test]
+fn test_admin_can_allow_and_revoke_a_caller_with_events() {
+    let f = setup();
+    let relay = Address::generate(&f.env);
+
+    f.allow(&relay);
+    assert!(f.client().is_caller_allowed(&relay));
+    let expected = CallerAllowed {
+        contract: relay.clone(),
+    };
+    assert_event_matches(&f, expected.topics(&f.env), expected.data(&f.env));
+
+    f.env.mock_auths(&[MockAuth {
+        address: &f.admin,
+        invoke: &MockAuthInvoke {
+            contract: &f.registry,
+            fn_name: "revoke_caller",
+            args: (relay.clone(),).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    f.client().revoke_caller(&relay);
+    assert!(!f.client().is_caller_allowed(&relay));
+    let expected = CallerRevoked {
+        contract: relay.clone(),
+    };
+    assert_event_matches(&f, expected.topics(&f.env), expected.data(&f.env));
+}
+
+#[test]
+fn test_revoking_a_caller_requires_the_admin() {
+    let f = setup();
+    let relay = Address::generate(&f.env);
+    f.allow(&relay);
+
+    let impostor = Address::generate(&f.env);
+    f.env.mock_auths(&[MockAuth {
+        address: &impostor,
+        invoke: &MockAuthInvoke {
+            contract: &f.registry,
+            fn_name: "revoke_caller",
+            args: (relay.clone(),).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(f.client().try_revoke_caller(&relay).is_err());
+    assert!(f.client().is_caller_allowed(&relay));
+}
+
+#[test]
+fn test_get_attestation_missing_id_is_rejected() {
+    let f = setup();
+    let missing = bytes(&f.env, 99);
+    assert_eq!(
+        f.client().try_get_attestation(&missing),
+        Err(Ok(raised(Error::AttestationNotFound)))
+    );
+}
+
+#[test]
+fn test_supersede_requires_both_attestations_to_exist() {
+    let f = setup();
+    let subject = Address::generate(&f.env);
+    let existing = bytes(&f.env, 70);
+    let missing = bytes(&f.env, 71);
+    let policy = bytes(&f.env, 9);
+
+    f.sign_submit(&subject, &existing, &policy);
+    f.client()
+        .submit_attestation(&subject, &subject, &existing, &model(&f.env), &policy);
+
+    assert_eq!(
+        f.client()
+            .try_supersede_attestation(&subject, &missing, &existing),
+        Err(Ok(raised(Error::AttestationNotFound)))
+    );
+    assert_eq!(
+        f.client()
+            .try_supersede_attestation(&subject, &existing, &missing),
+        Err(Ok(raised(Error::AttestationNotFound)))
+    );
+}
+
+#[test]
+fn test_version_is_two() {
+    let f = setup();
+    assert_eq!(f.client().version(), 2);
+}
+
+#[test]
+fn test_attestation_records_ledger_and_survives_timestamp_advance() {
+    let f = setup();
+    let subject = Address::generate(&f.env);
+    let id = bytes(&f.env, 80);
+    let policy = bytes(&f.env, 9);
+
+    f.env.ledger().set_timestamp(1_700_000_000);
+    f.env.ledger().set_sequence_number(123);
+
+    f.sign_submit(&subject, &id, &policy);
+    f.client()
+        .submit_attestation(&subject, &subject, &id, &model(&f.env), &policy);
+    assert_eq!(f.client().get_attestation(&id).ledger, 123);
+
+    f.env.ledger().set_timestamp(1_700_086_400);
+    f.env.ledger().set_sequence_number(124);
+    assert!(f.client().verify_attestation(&id, &subject));
+    assert_eq!(f.client().get_attestation(&id).ledger, 123);
 }
